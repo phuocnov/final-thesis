@@ -1,0 +1,38 @@
+# Live attack detector image: Argus (for pcap -> flow records) + CPU PyTorch/PyG + the model.
+# Built on flowtools:local (which already has argus-client/server + tcpdump on debian bookworm), so
+# live_detect.py can extract flows NATIVELY in-container (no docker-in-docker). The trained checkpoint
+# is baked in at /app/model.pt.
+#
+#   docker build -f Dockerfile.flowtools -t flowtools:local .   # base, if not built yet
+#   docker build -f Dockerfile.detector  -t detector:local  .
+#
+# See docs/build_dataset/live-detection.md and 08_deploy_detector.sh.
+FROM flowtools:local
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 python3-venv python3-pip ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Isolated venv (debian bookworm is PEP 668 externally-managed). CPU-only wheels keep the image lean.
+ENV VENV=/opt/venv
+RUN python3 -m venv "$VENV"
+ENV PATH="$VENV/bin:$PATH"
+RUN pip install --no-cache-dir --upgrade pip \
+ && pip install --no-cache-dir torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu \
+ && pip install --no-cache-dir torch_geometric==2.6.1 numpy pandas networkx scikit-learn
+
+WORKDIR /app
+# two_view_hetero_gat.py provides load_checkpoint/score_netflows; predict.py is handy for debugging.
+COPY two_view_hetero_gat.py predict.py live_detect.py model.pt /app/
+
+# Defaults; detector-deployment.yaml overrides via env. ARGUS_MODE=native uses the in-image argus.
+ENV CHECKPOINT=/app/model.pt \
+    PCAP_DIR=/cap \
+    ALERTS=/alerts/alerts.csv \
+    ARGUS_MODE=native \
+    DEVICE=cpu \
+    INTERVAL=15 \
+    GRACE=10 \
+    DELETE_PROCESSED=1
+
+ENTRYPOINT ["python3", "/app/live_detect.py"]

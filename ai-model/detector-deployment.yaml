@@ -1,0 +1,69 @@
+# Live two-view GAT attack detector, self-contained in one pod:
+#   - `capture`  : tcpdump on bridge + eth0 (headers-only, 60 s rotation) -> shared /cap volume
+#   - `detector` : live_detect.py reads completed pcaps, runs Argus, scores with the baked-in model,
+#                  prints alerts to stdout and appends them to /alerts/alerts.csv
+#
+# It does its OWN capture (hostNetwork + NET_RAW/NET_ADMIN), so it does NOT depend on the
+# capture-daemonset used for dataset building -- running both is harmless but unnecessary.
+#
+# Deploy with ai-model/08_deploy_detector.sh (builds + loads the image, then applies this).
+# See docs/build_dataset/live-detection.md.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gat-detector
+  namespace: kube-system
+  labels: { app: gat-detector }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: gat-detector }
+  template:
+    metadata:
+      labels: { app: gat-detector }
+      annotations:
+        sidecar.istio.io/inject: "false"   # must see raw node traffic, not be meshed
+    spec:
+      hostNetwork: true
+      tolerations:
+        - operator: Exists                 # schedule on the single (control-plane) minikube node
+      volumes:
+        - name: cap
+          emptyDir: {}
+        - name: alerts
+          emptyDir: {}                     # alerts.csv is ephemeral; stdout (kubectl logs) is the durable record
+      containers:
+        # --- capture: rolling headers-only pcaps, 60 s windows (same filters as capture-daemonset.yaml) ---
+        - name: capture
+          image: nicolaka/netshoot:v0.13
+          securityContext:
+            capabilities: { add: ["NET_RAW", "NET_ADMIN"] }
+          command: ["/bin/bash", "-c"]
+          args:
+            - >
+              tcpdump -i bridge -s 128 -U -G 60 -w /cap/bridge_%Y%m%d-%H%M%S.pcap
+              -Z root 'not port 15012 and not port 15014' &
+              tcpdump -i eth0 -s 128 -U -G 60 -w /cap/eth0_%Y%m%d-%H%M%S.pcap
+              -Z root 'not port 22' &
+              wait -n
+          volumeMounts:
+            - { name: cap, mountPath: /cap }
+        # --- detector: extract + score each completed pcap ---
+        - name: detector
+          image: detector:local
+          imagePullPolicy: IfNotPresent       # built locally + `minikube image load`; never pull
+          env:
+            - { name: PCAP_DIR, value: "/cap" }
+            - { name: ALERTS, value: "/alerts/alerts.csv" }
+            - { name: ARGUS_MODE, value: "native" }
+            - { name: DEVICE, value: "cpu" }
+            - { name: INTERVAL, value: "15" }   # scan the pcap dir every 15 s
+            - { name: GRACE, value: "70" }      # a 60 s-rotated pcap is "done" ~a window after it started
+            - { name: DELETE_PROCESSED, value: "1" }
+            # - { name: THRESHOLD, value: "0.7" }  # uncomment to override the baked-in cut (fewer false alarms)
+          volumeMounts:
+            - { name: cap, mountPath: /cap }
+            - { name: alerts, mountPath: /alerts }
+          resources:
+            requests: { cpu: "250m", memory: "512Mi" }
+            limits:   { cpu: "2",    memory: "2Gi" }
