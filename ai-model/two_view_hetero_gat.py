@@ -661,7 +661,9 @@ def main():
     ap.add_argument('--drop_strong', action='store_true', help='drop sttl/dttl features (harder task)')
     ap.add_argument('--hid', type=int, default=32)
     ap.add_argument('--heads', type=int, default=4)
-    ap.add_argument('--epochs', type=int, default=100)
+    ap.add_argument('--epochs', type=int, default=250,
+                    help='full-batch training steps (more = better/steadier convergence; 250 cut AUC '
+                         'variance ~3x vs 100 on the captured data)')
     ap.add_argument('--lr', type=float, default=5e-3, help='peak learning rate (after warmup)')
     ap.add_argument('--warmup', type=int, default=10,
                     help='linear LR warmup epochs before cosine decay (stability; 0 = no warmup)')
