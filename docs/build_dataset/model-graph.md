@@ -220,6 +220,13 @@ GPU and skews training. `--max_normal N` downsamples the normal class per split 
 attack flows) to cap graph size and ease the imbalance; the test set is then reported at that
 capped base rate. `--device cpu|cuda|auto` chooses where to run (CPU avoids GPU memory limits).
 
+**Training stability (defaults).** Full-batch training can occasionally collapse a seed into an
+all-normal solution early on. To damp this the optimiser uses **gradient clipping** (`--clip`, default 1.0),
+a **linear LR warmup then cosine decay** (`--warmup`, default 10 epochs; `--lr` is the peak), and
+**sqrt-tamed** inverse-frequency class weights. These curb the early blow-up and ease over-alerting; the
+epoch is still chosen by validation AUC and the decision threshold tuned on validation. `--save` ships the
+best-**validation** seed, so a still-unlucky seed never reaches the exported `model.pt`.
+
 ---
 
 ## 5. Why this shape (thesis framing)

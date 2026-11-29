@@ -27,7 +27,7 @@ Usage
   python two_view_hetero_gat.py ... --drop_strong              # drop sttl/dttl (harder task)
   python two_view_hetero_gat.py ... --task multiclass          # per-attack-class, macro-F1 + accuracy
 """
-import argparse, glob, os
+import argparse, glob, math, os
 import numpy as np
 import pandas as pd
 import networkx as nx
@@ -341,10 +341,21 @@ def run_once(splits, svc, n_cls, classes, views, mapping, seed, a, dev, cat_orde
 
     model = TwoViewGAT(g_tr['x'].shape[1], g_tr['n_svc'], a.hid, a.heads, n_cls=n_cls, views=VIEWS[views]).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+    # LR warmup (linear 0->lr over `warmup` epochs) then cosine decay toward 0. Warmup keeps the first,
+    # fragile steps small so the model can't blow up into an all-normal basin; cosine stabilises late.
+    warmup = max(0, int(getattr(a, 'warmup', 10)))
+    def _lr_mult(ep):                                    # ep is 0-indexed epoch count from LambdaLR
+        e = ep + 1
+        if warmup and e <= warmup:
+            return e / warmup
+        prog = (e - warmup) / max(1, a.epochs - warmup)
+        return 0.5 * (1 + math.cos(math.pi * min(prog, 1.0)))
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr_mult)
+    clip = float(getattr(a, 'clip', 1.0))
     cnt = torch.bincount(g_tr['y'][m_tr], minlength=n_cls).float()
-    w = cnt.sum() / (n_cls * cnt.clamp(min=1))
-    if n_cls > 2:                                    # tame the huge weights of very rare classes
-        w = w.sqrt().clamp(max=20)
+    w = (cnt.sum() / (n_cls * cnt.clamp(min=1))).sqrt()  # sqrt-tame inverse-freq weights (gentle; curbs over-alerting)
+    if n_cls > 2:                                        # also cap the huge weights of very rare classes
+        w = w.clamp(max=20)
     w = w.to(dev)
 
     def evaluate(g, mask, details=False, thr=0.5, tune=False):
@@ -384,7 +395,10 @@ def run_once(splits, svc, n_cls, classes, views, mapping, seed, a, dev, cat_orde
         logits, _ = model(g_tr)
         loss = F.cross_entropy(logits[m_tr], g_tr['y'][m_tr], weight=w)
         loss.backward()
+        if clip > 0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), clip)   # stop early gradient spikes
         opt.step()
+        sched.step()                                                   # warmup -> cosine decay
         f1v, aucv, _, thrv = evaluate(g_va, m_va, tune=(n_cls == 2))   # thrv = F1-optimal cut on val
         sel = aucv if (n_cls == 2 and not np.isnan(aucv)) else f1v      # robust epoch score
         if sel > best:
@@ -648,7 +662,11 @@ def main():
     ap.add_argument('--hid', type=int, default=32)
     ap.add_argument('--heads', type=int, default=4)
     ap.add_argument('--epochs', type=int, default=100)
-    ap.add_argument('--lr', type=float, default=5e-3)
+    ap.add_argument('--lr', type=float, default=5e-3, help='peak learning rate (after warmup)')
+    ap.add_argument('--warmup', type=int, default=10,
+                    help='linear LR warmup epochs before cosine decay (stability; 0 = no warmup)')
+    ap.add_argument('--clip', type=float, default=1.0,
+                    help='gradient-norm clip for training stability (0 = off)')
     ap.add_argument('--explain', metavar='DIR',
                     help='write explanations.csv + PNGs for the test set of the first seed. Works for any '
                          '--views: single views (l34/l7/none) get diagnostic plots (per-class detection, '
